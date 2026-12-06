@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"log/slog"
@@ -16,28 +17,37 @@ import (
 	"github.com/openai/openai-go/v3/responses"
 )
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	b := assert.Ok(json.Marshal(v))
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(b)
+type responseError struct {
+	Code    responses.ResponseErrorCode `json:"code"`
+	Message string                      `json:"message"`
+	status  int
 }
 
-func writeUpstreamError(w http.ResponseWriter, err error) {
-	status := http.StatusBadGateway
+func newResponseError(err error) responseError {
+	var (
+		code   = responses.ResponseErrorCodeServerError
+		status = http.StatusBadGateway
+	)
 	if se, ok := errors.AsType[statusError](err); ok {
 		switch se.code {
 		case http.StatusUnauthorized, http.StatusForbidden:
 			// Don't let Codex mistake these for an expired session.
+		case http.StatusTooManyRequests:
+			code, status = responses.ResponseErrorCodeRateLimitExceeded, se.code
 		default:
 			if se.code >= 400 && se.code < 600 {
 				status = se.code
 			}
 		}
 	}
-	writeJSON(w, status, map[string]any{
-		"error": map[string]any{"code": "upstream_error", "message": err.Error()},
-	})
+	return responseError{code, err.Error(), status}
+}
+
+func (e responseError) writeHTTP(w http.ResponseWriter) {
+	b := assert.Ok(json.Marshal(map[string]any{"error": e}))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(e.status)
+	_, _ = w.Write(b)
 }
 
 func extractParts(c responses.EasyInputMessageContentUnionParam) []string {
@@ -95,6 +105,127 @@ func normalizeConversation(
 	return conv
 }
 
+func outputMessage(
+	id, text string, status responses.ResponseOutputMessageStatus,
+) responses.ResponseOutputMessageParam {
+	// Another case of openai-go being a client SDK biting us:
+	// content is required but tagged omitzero.
+	content := []responses.ResponseOutputMessageContentUnionParam{}
+	if text != "" {
+		content = append(content, responses.ResponseOutputMessageContentUnionParam{
+			OfOutputText: &responses.ResponseOutputTextParam{
+				// Similar to above, annotations is required but tagged omitzero.
+				Annotations: []responses.ResponseOutputTextAnnotationUnionParam{},
+				Text:        text,
+			},
+		})
+	}
+	return responses.ResponseOutputMessageParam{ID: id, Content: content, Status: status}
+}
+
+type eventEmitter struct {
+	responseID, model string
+	createdAt         int64
+	yield             func(map[string]any) bool
+
+	seq       int64
+	messageID string
+	text      strings.Builder
+}
+
+func (e *eventEmitter) emit(event string, data map[string]any) bool {
+	data["type"], data["sequence_number"] = event, e.seq
+	e.seq++
+	return e.yield(data)
+}
+
+func (e *eventEmitter) emitResponse(
+	event string, status responses.ResponseStatus, out []responses.ResponseOutputMessageParam, err error,
+) bool {
+	// Map instead of responses.Response lets us skip unset fields.
+	m := map[string]any{
+		"id": e.responseID, "created_at": e.createdAt, "model": e.model,
+		"object": "response", "output": out, "status": status,
+	}
+	if err != nil {
+		m["error"] = newResponseError(err)
+	}
+	return e.emit(event, map[string]any{"response": m})
+}
+
+func (e *eventEmitter) emitText(delta string) bool {
+	assert.True(delta != "", "empty text delta")
+	if e.messageID == "" {
+		e.messageID = "msg_" + rand.Text()
+		item := outputMessage(e.messageID, "", responses.ResponseOutputMessageStatusInProgress)
+		// responses.ResponseOutputItemAddedEvent
+		if !e.emit("response.output_item.added", map[string]any{"item": item, "output_index": 0}) {
+			return false
+		}
+	}
+	e.text.WriteString(delta)
+	// responses.ResponseTextDeltaEvent
+	return e.emit("response.output_text.delta", map[string]any{
+		"content_index": 0, "delta": delta, "item_id": e.messageID, "output_index": 0,
+	})
+}
+
+func (e *eventEmitter) complete() {
+	var output []responses.ResponseOutputMessageParam
+	if e.messageID != "" {
+		item := outputMessage(e.messageID, e.text.String(), responses.ResponseOutputMessageStatusCompleted)
+		// responses.ResponseOutputItemDoneEvent
+		if !e.emit("response.output_item.done", map[string]any{"item": item, "output_index": 0}) {
+			return
+		}
+		output = append(output, item)
+	}
+	e.emitResponse("response.completed", responses.ResponseStatusCompleted, output, nil)
+}
+
+func responseEvents(model string, stream iter.Seq2[string, error]) (iter.Seq[map[string]any], error) {
+	// Peek at the first item so pre-stream errors return before headers are sent.
+	var (
+		next, stop     = iter.Pull2(stream)
+		delta, err, ok = next()
+	)
+	if err != nil {
+		stop()
+		return nil, err
+	}
+	return func(yield func(map[string]any) bool) {
+		defer stop()
+		e := eventEmitter{
+			responseID: "resp_" + rand.Text(), model: model, createdAt: time.Now().Unix(), yield: yield,
+		}
+		if !e.emitResponse("response.created", responses.ResponseStatusInProgress, nil, nil) {
+			return
+		}
+		for ; ok; delta, err, ok = next() {
+			if err != nil {
+				e.emitResponse("response.failed", responses.ResponseStatusFailed, nil, err)
+				return
+			}
+			if !e.emitText(delta) {
+				return
+			}
+		}
+		e.complete()
+	}, nil
+}
+
+func writeSSE(w http.ResponseWriter, events iter.Seq[map[string]any]) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	rc := http.NewResponseController(w)
+	for ev := range events {
+		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev["type"], assert.Ok(json.Marshal(ev)))
+		if err != nil || rc.Flush() != nil {
+			return
+		}
+	}
+}
+
 type responsesHandler struct {
 	providers map[string]provider
 	fallback  http.Handler
@@ -108,37 +239,6 @@ func (h *responsesHandler) register(prov provider, models ...string) {
 	for _, m := range models {
 		h.providers[m] = prov
 	}
-}
-
-func writeProviderResponse(w http.ResponseWriter, model string, stream iter.Seq2[string, error]) {
-	var text strings.Builder
-	for delta, err := range stream {
-		if err != nil {
-			writeUpstreamError(w, err)
-			return
-		}
-		text.WriteString(delta)
-	}
-	var output []responses.ResponseOutputMessageParam
-	if text.Len() > 0 {
-		output = append(output, responses.ResponseOutputMessageParam{
-			ID: "msg_" + rand.Text(),
-			Content: []responses.ResponseOutputMessageContentUnionParam{{
-				OfOutputText: &responses.ResponseOutputTextParam{
-					// Another case of openai-go being a client SDK biting us:
-					// annotations is required but tagged omitzero.
-					Annotations: []responses.ResponseOutputTextAnnotationUnionParam{},
-					Text:        text.String(),
-				},
-			}},
-			Status: responses.ResponseOutputMessageStatusCompleted,
-		})
-	}
-	// Map instead of responses.Response lets us skip unset fields.
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id": "resp_" + rand.Text(), "created_at": time.Now().Unix(), "model": model,
-		"object": "response", "output": output, "status": responses.ResponseStatusCompleted,
-	})
 }
 
 func (h *responsesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -170,5 +270,10 @@ func (h *responsesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conv := normalizeConversation(req.Instructions.Value, req.Input.OfInputItemList)
-	writeProviderResponse(w, req.Model, prov.stream(r.Context(), conv, req.Model))
+	events, err := responseEvents(req.Model, prov.stream(r.Context(), conv, req.Model))
+	if err != nil {
+		newResponseError(err).writeHTTP(w)
+		return
+	}
+	writeSSE(w, events)
 }
